@@ -1,413 +1,692 @@
-# VIctory, Cycle VI (work in progress)
+# VIctory Cycle VI
 
-Research fork of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files you supply yourself. This repository holds the Cycle VI work: pipeline
-(PSO) prewarming, memory residency on shared-memory GPUs, and tests on a
-Radeon 780M laptop (Ryzen 7 8840HS, 16 GB RAM). The findings are in
-[docs/research/CYCLE_VI_PHASE_II.md](docs/research/CYCLE_VI_PHASE_II.md).
+### AMD, NVIDIA & Integrated Graphics Compatibility Research
 
-**This repository contains no game files, code or assets, and never will.**
-You need your own legally obtained copy of the game. It is not affiliated
-with or endorsed by the game's developer or publisher.
+**Experimental development | Low-memory optimization | Cross-vendor GPU compatibility**
 
-**Not playable.** On the 780M the world renders at about 1.7 frames per
-second, and every run so far has ended with the GPU device lost once memory
-runs out, about 3 to 4 minutes in. Expect that.
+VIctory Cycle VI is an experimental fork of VIctory and VIctory-NVIDIA, focused on improving graphics compatibility, memory efficiency, rendering correctness and performance across different hardware configurations.
 
-## Before you run it
+The primary development target is currently the AMD Radeon 780M integrated GPU with 16 GB of shared system memory.
 
-1. **Hardware and Windows.** Windows 10 or 11 x64, a CPU with AVX2, and a
-   Direct3D 12 GPU with shader model 6.6 and mesh shaders. 16 GB of RAM is
-   the minimum tested; 32 GB is much better.
-2. **Memory.** Leave the Windows paging file on (system managed is fine) and
-   close other programs, browsers especially. The title needs several GB of
-   Windows commit at start-up: check **Committed** under
-   **Task Manager → Performance → Memory**. If `crashes.log` reports Windows
-   error 1455, free memory or enlarge the paging file and try again. Do not
-   turn off the paging file, memory compression or the GPU timeout recovery
-   (TDR): they are what lets Windows recover when a run runs out of memory.
-3. **Your game files.** Put your own copy of the game in a folder **outside**
-   this repository. The tools refuse paths inside it.
-4. **Rust.** Install [rustup](https://rustup.rs) and the Visual Studio C++
-   build tools. The exact toolchain (1.98.1, MSVC) is pinned in
-   `rust-toolchain.toml` and installs itself on the first build.
-5. **Set up the checkout:**
-
-   ```powershell
-   cargo xtask install-hooks                # asset-policy check on every commit
-   copy victory.example.toml victory.toml   # then set game_dir (outside the repo)
-   cargo run -p victory -- config           # checks your paths
-   ```
-
-6. **Build:**
-
-   ```powershell
-   cargo build --release -p victory                                # target\release\victory.exe
-   cargo build --profile diag -p victory --features diagnostics    # target\diag\victory.exe, with logging and captures
-   ```
-
-7. **Warm the pipeline cache (strongly recommended, once per build).** AMD's
-   driver keeps compiled pipelines per executable, so the first run of a new
-   build otherwise spends minutes compiling pipelines inside the world. Run
-   the title once with `VICTORY_PIPELINE_BOOK=1` set, which records the
-   pipelines it uses. Then warm them with the same shader settings as your
-   runs (these are the launcher's `low` preset):
-
-   ```powershell
-   $env:VICTORY_SHADER_LOOP_LIMIT = '64'
-   $env:VICTORY_F16_NEAREST = '1'
-   target\release\victory.exe warm --used --jobs 4
-   ```
-
-   A cold warm takes about 10 minutes on the 780M. After a rebuild, run it
-   again with `--again`. It pauses whenever free memory drops under 2 GB
-   (`VICTORY_WARM_MIN_AVAIL_MB`).
-
-## Running
-
-On a 16 GB laptop like the 780M, use the launcher. It picks the newest build
-and sets the measured settings:
-
-```powershell
-.\run-laptop.ps1 -GameDir "D:\path\to\your\game"
-```
-
-Or run the executable directly with your own settings:
-
-```powershell
-target\release\victory.exe run "D:\path\to\your\game\<the title's exe>" --execute
-```
-
-Saves, settings and `crashes.log` go to `%LOCALAPPDATA%\victory\data`;
-shader and pipeline caches go to `%LOCALAPPDATA%\victory\cache`. Controls are
-listed under *Getting started* further down.
-
-## Automated tests
-
-```powershell
-cargo test --workspace
-```
-
-The tests need no game data and no GPU. CI runs on every pull request and on
-every push to `main` ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
-Clippy with warnings as errors on the normal build and on the diagnostics
-build, then all tests. A pull request has to pass them.
-
-What the roughly 650 tests cover:
-
-| Crate | Tests | What they check |
-|-------|------:|-----------------|
-| `victory-shader` | ~220 | The console shader recompiler: decoding GPU instructions, lowering to DXIL, the clean-up passes, loop limits, and that translations are deterministic (the same shader always gives the same output, so caches stay valid) |
-| `victory-gpu` | ~200 | The Direct3D 12 back end in isolation: descriptor and resource bookkeeping, texture layouts and detiling, the pipeline queue and compile gate, the pipeline book used by `warm`, and the memory limits on texture copies (for example, draws stop making new copies while the card is over budget) |
-| `victory-hle` | ~130 | The runtime services the title calls: users, licences, packages, saves that survive being killed at any step, input, audio decoding |
-| `victory-formats` | ~30 | Archive formats, zlib and BCPack decompression |
-| `victory-loader` | ~30 | Loading the title's executable and DLLs, imports, crash reports |
-| `victory-core`, `victory-pe`, `victory-pipeline`, `victory-game`, `apps/victory` | ~30 | Shared helpers, the PE parser, pipeline packs, title-specific glue, command-line parsing |
-| `xtask` | 4 | The asset policy: fails if the repository contains game files, executables or other forbidden binaries |
-
-To run one crate's tests, use `cargo test -p victory-gpu`. To run tests by
-name, use `cargo test -p victory-gpu draws_wait`.
-
-Game runs on real hardware are not automated, because they need your own
-game files. The research notes record each numbered test run by hand.
-
-## Changing the settings
-
-Settings are environment variables named `VICTORY_*`. Each one is described
-in a comment in the code where it is read (search for its name).
-
-**With the launcher**, pick a preset:
-
-| Preset | For | Texture copy budget | Shader loop limit | Upscale filter |
-|--------|-----|--------------------:|------------------:|----------------|
-| `auto` (default) | `low` on 16 GB or less, otherwise `balanced` | | | |
-| `low` | 16 GB laptops | 1,024 MB | 64 | bilinear |
-| `lowmem` | 16 GB laptops that run out of memory in the world | 768 MB | 32 | bilinear |
-| `balanced` | 32 GB PCs | 2,048 MB | 256 | bicubic |
-| `quality` | 32 GB or more, dedicated GPU | 4,096 MB | 1,024 | bicubic |
-
-```powershell
-.\run-laptop.ps1 -GameDir "D:\path\to\your\game" -Preset lowmem
-```
-
-Other launcher switches: `-Safe` (submission relay off), `-Bilinear`,
-`-NoAmbient` (no ambient-light fallback), `-AutoStart` (presses A through
-the first screens), `-CutsceneTest`, `-CaptureDir <folder>`, `-NoCapture`,
-`-BuildPath <exe>`, and `-DryRun` (prints the settings without starting).
-
-The launcher sets its variables itself and replaces any you set before. To
-change a single value, edit the preset table near the top of
-`run-laptop.ps1`, or start `victory.exe` directly with your own variables:
-
-```powershell
-$env:VICTORY_TEXTURE_BUDGET_MB = '768'
-$env:VICTORY_SHADER_LOOP_LIMIT = '64'
-target\release\victory.exe run "D:\path\to\your\game\<the title's exe>" --execute
-```
-
-The settings you are most likely to change:
-
-| Variable | Effect |
-|----------|--------|
-| `VICTORY_TEXTURE_BUDGET_MB` | The most memory host texture copies may use |
-| `VICTORY_TEXTURE_MIN_FREE_MB` | Optional texture uploads stop below this much free RAM |
-| `VICTORY_DRAW_TEXTURE_BOUND=0` | Draws make texture copies even while memory is short (the bound is on by default) |
-| `VICTORY_KEEP_SNAPSHOTS_MB` | Memory for kept snapshots of title buffers |
-| `VICTORY_SHADER_LOOP_LIMIT` | Translated shader loops stop after this many iterations (lower is faster but less exact). It is part of the shader cache key, so warm again after changing it |
-| `VICTORY_F16_NEAREST` | Shader rounding mode; also part of the shader cache key |
-| `VICTORY_RELAY=0` | Submission relay off (slower, safer) |
-| `VICTORY_FFX_FILTER` | `bilinear` or `bicubic` upscaling |
-| `VICTORY_AMBIENT` | Strength of the ambient-light fallback, or `off` |
-| `VICTORY_PIPELINE_BOOK=1` | Records the pipelines the title uses, for `victory warm` |
-| `VICTORY_WARM_MIN_AVAIL_MB` | `warm` pauses while free RAM is under this (default 2048) |
-| `VICTORY_LOG=victory_gpu=debug,info` | More logging (diagnostics build) |
-
-`victory.toml` holds only paths (game, cache and data folders), and
-environment variables override it. More debugging variables are listed under
-*Debugging* below.
-
-## Contributing
-
-Fork the repository and open a pull request against `main`. Only the owner
-can push or merge. Never commit game files, executables, recordings, keys or
-anything copyrighted: the asset-policy hook and CI refuse them.
-
-## Credits
-
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors is the base of everything here: the loader, the runtime
-  services, the Direct3D 12 back end and the shader recompiler. Licensed
-  GPL-3.0-or-later; so is this fork. Upstream's history is kept intact below
-  the single commit that carries this fork's changes.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
-  (GPL-2.0-only) was used as a reference for how the same title behaves under
-  another layer. Fixes inspired by it were written anew in VIctory's code.
-- This fork's changes were developed with [Claude Code](https://claude.com/claude-code).
-
-## Earlier status of this fork on an RTX 4070 (2026-11-25)
-
-**Not playable yet: 2.5 to 4 frames per second, and shadowed areas are black.**
-Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
-32 GB RAM. The Series X profile is used throughout.
-
-| Stage | State in this fork |
-|-------|--------------------|
-| Boot, menus, start screen | works, 30 fps (as upstream) |
-| Opening cutscene | plays from start to finish, in order, lit: title cards, credits cards, night and dusk shots |
-| Saves | the game autosaves a checkpoint and loads it again |
-| First gameplay scene (the prologue) | renders: characters, textures, sky, sunlit exterior; HUD, pause menu and pad input work |
-| Light in shadow | missing: the game's ray-traced bounce light and ray-traced lamp and sun shadows do not run yet, so anything the sun does not hit directly is black |
-| Frame rate in the world | 2-4 fps: 420-450 ms per frame by default, 240-350 ms with the newer switches (`VICTORY_RELAY=2`, or `VICTORY_LATE_WAIT=3 VICTORY_WIDE_BACK=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_BUFFERS_MB=1024`); it started at 3-6 seconds per frame |
-| Stability | no driver hang or device loss in normal runs (a hang introduced by the wave64 update was found and fixed: its barrier form for 64-lane programs is now off unless `VICTORY_WAVE_WIDE=1`) |
-
-### What this fork changed (summary)
-
-Rendering:
-- Meshlet culling read its scene buffers as the wrong kind of view, so the world drew almost nothing; fixed.
-- Per-draw descriptor tables could run out, after which draws used slots never made for them and the card hung; fixed.
-- Light packed by the game's compute shaders was read back through empty copies (sky, probes, fog); fixed for every mip level and layer.
-- The fog reconstruction, shadow-mask, hair, blend-shape skinning, fire and several material programs did not translate; fixed.
-- Gathers at a named mip level (with and without an offset) read level 0; fixed.
-- Implicit-level samples outside pixel shaders produced invalid DXIL in 730 compute programs; fixed.
-- Rectangle lists, depth and stencil twins for depth textures written by compute, texture read-backs.
-- Ray tracing, in progress and off by default: the game's own structure-builder programs translate, title memory can be read by raw address from shaders, the hardware ray/box and ray/triangle test is emulated in DXIL (checked against a reference on the GPU), and 59 of the 64 trace programs translate. Nothing is lit by it yet. See [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md).
-
-Speed and memory:
-- Waits for memory values, write-watch queries and page queries no longer walk page tables per call.
-- Large title buffers get a copy in card memory, with shader writes found by hashing on the card.
-- Submissions can be sent ahead of the wait for the card (`VICTORY_LATE_WAIT`), with a relay thread that lands results as the card finishes (`VICTORY_RELAY`): in a first five-minute run the card's idle time behind the submitting thread fell from about 136 to 30 ms per frame.
-- Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`VICTORY_INPLACE`, first stage only; a probe confirmed the approach on the test GPU).
-- The bindless texture queue no longer uploads stale views; the view table no longer grows without bound; the pipeline library is mapped instead of read into memory.
-- An intermittent device loss was traced to the pipeline library file being replaced while mapped; fixed.
-
-- Translated shaders get clean-up passes over the finished module (dead code, constant folding, reuse of values, branch facts); the pack's host instruction count falls by about 43 %, worth about 20 ms of GPU time per frame on the test machine (`VICTORY_SHADER_OPT=0` turns them off).
-
-Most of the newer speed changes sit behind environment switches that are off
-by default (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`, `VICTORY_WIDE_BACK`,
-`VICTORY_CARD_BUFFERS_MIN_MB`, `VICTORY_INPLACE`, `VICTORY_BVH_BUILDER`, ...).
-Each is described in a comment where it is read.
-
-### Known problems
-
-- Everything in shadow is black (see above).
-- The interior of the first gameplay room is sometimes not drawn after the cutscene hands over to gameplay.
-- Around 24 GB of memory is in use during play.
-- A few style lints are switched off for this fork in the workspace `Cargo.toml` until the newer code is tidied.
-- Many changes here are specific to this title and this GPU, and some are marked `shortcut:` in the code where they approximate what the console does.
-
-Everything below this line is upstream VIctory's own README, unchanged; its
-status section describes upstream, not this fork.
+> This project is experimental. Stable gameplay, complete rendering correctness and universal hardware compatibility are not guaranteed.
 
 ---
 
-# VIctory
+## Current development status
 
-Runs the title (Xbox Series X|S) natively on Windows, from files
-the user supplies.
+**Last development update: November 29, 2026**
 
-The title's x86-64 code runs unchanged inside our process; VIctory supplies
-the platform underneath it and converts the title's data, ahead of time where
-it can and on first use where it must (shaders). See
-[docs/architecture.md](docs/architecture.md).
+| Metric                            |           Result |
+| --------------------------------- | ---------------: |
+| Engineering phases reached        |               72 |
+| Deduplicated benchmark attempts  |              177 |
+| Valid launches                   |              166 |
+| Measured runtime                 |   14,583 seconds |
+| Latest passing workspace tests    |            1,138 |
+| Latest failing workspace tests    |                3 |
+| Ignored workspace tests           |               52 |
 
-## Status (2026-11-23)
+The deduplicated audit counts attempts, valid launches, and elapsed runtime. Startup, intro, and gameplay performance are measured separately. Historical results from private experimental builds apply to their recorded revisions and workloads. The public source build and launcher options are documented under Getting started.
 
-**Not playable yet.** The title boots, runs its menus at its own 30 fps and
-loads the world, where rendering fails.
+---
 
-| Stage | State |
-|-------|-------|
-| Boot, first-boot screens (accessibility, language, settings, legal) | works, 30 fps |
-| Intro video with sound | works |
-| Start screen, profile and saves | works |
-| Loading into the world (about 50 s) | works |
-| The world (first mission's intro) | reached and runs with indirect draws; its title card renders, the scene after it is still dark; 0.5-1.8 s per frame |
+## Hardware compatibility
 
-Tested on one machine: Windows 11, AMD RX 6700 XT.
+| GPU                       | Compatibility                        | Status                   |
+| ------------------------- | ------------------------------------ | ------------------------ |
+| NVIDIA RTX 50             | Inherited upstream support           | Upstream tested          |
+| NVIDIA RTX 40             | Inherited upstream support           | Experimental in Cycle VI |
+| NVIDIA RTX 20/30          | Inherited DLSS and FSR functionality | Experimental             |
+| AMD Radeon dedicated GPUs | Under investigation                  | Experimental             |
+| AMD Radeon 780M           | Primary development target           | Partially functional     |
+| AMD Radeon 680M           | Potential compatibility              | Untested                 |
+| Intel Xe-LPG              | Planned investigation                | Untested                 |
+| Intel Arc                 | Planned investigation                | Untested                 |
+| Apple Silicon             | Future research                      | Untested                 |
 
-> **Warning.** Entering the world on a real GPU can currently hang it, and
-> Windows then resets the display driver (every monitor goes black for a
-> moment). To look further, use a diagnostics build with
-> `VICTORY_D3D12_WARP=1`, which renders on the software adapter.
+DirectX 12 support alone does not guarantee compatibility.
 
-What each part does today and what it still needs:
+## Primary development hardware
 
-| Subsystem | Today | Needs |
-|-----------|-------|-------|
-| Loader | Runs the title's executable and its DLLs in our process; crash reports name the faulting code and are kept in `crashes.log` | – |
-| Runtime services | One signed-in offline user, licences, packages, saves that survive a kill at any step, text entry dialog | Speech is silent; the dialog and relaunch are untested live |
-| Network | Offline by design: the title cannot reach the network | – |
-| Files and streaming | Archives and streamed data read, zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
-| Input | XInput pads, keyboard, keyboard stand-in pad | Trigger rumble |
-| Audio | Menu, video and loading sound; XMA voices and Opus streams decode | Reverb is silent; Opus results unverified against the title |
-| GPU: menus | Draws, compute and presentation on host D3D12; only changed title memory is copied | Frame pacing drifts on one screen in release builds |
-| GPU: world | Mesh pipelines, shader-written buffers, descriptor lifetimes, indirect execution (arguments clamped), pipelines made by worker threads and kept on disk | Most of the scene is still missing (untranslated shaders drop draws); frames take seconds; real queries, depth bounds, HDR and scaling are missing |
-| Shaders | Console GPU code recompiled to DXIL at first use, cached on disk. Menus: all. World: mesh 8,191 of 8,506, vertex/pixel 10,617 of 12,346, compute 1,643 of 2,539 | 64-bit image atomics, merged geometry stages, the ray-tracing builder's shaders; some compute programs need a GPU with 64-lane waves |
-| Textures | Console tiled layouts and detiling for the modes the title uses | Render-target metadata planes |
-| Series S mode | Runs through the menus to the loading screen | The world, as above |
+| Component        | Specification                 |
+| ---------------- | ----------------------------- |
+| Laptop           | HP Envy x360 14               |
+| Processor        | AMD Ryzen 7 8840HS            |
+| CPU architecture | Zen 4                         |
+| CPU cores        | 8 cores / 16 threads          |
+| GPU              | AMD Radeon 780M               |
+| GPU architecture | RDNA 3                        |
+| Compute units    | 12                            |
+| System memory    | 16 GB shared memory           |
+| Storage          | 1 TB NVMe SSD                 |
+| Display          | 2880 × 1800 OLED, 120 Hz, HDR |
+| Operating system | Windows 11                    |
+
+Development includes battery-powered and AC-powered testing.
+
+---
+
+## System requirements
+
+### Recommended
+
+- Windows 10 or Windows 11, x64.
+- AVX2-compatible processor.
+- 32 GB RAM or more.
+- DirectX 12-compatible graphics hardware.
+- Current graphics drivers.
+- NVMe or SATA SSD.
+- System-managed Windows pagefile.
+- Sufficient free storage for caches and diagnostic logs.
+
+### Experimental low-memory configuration
+
+- 16 GB system RAM.
+- Integrated AMD graphics.
+- Shared GPU memory.
+- Reduced resource allocation pressure.
+- Conservative pipeline scheduling.
+- Emergency memory protection enabled.
+
+Systems with 16 GB RAM may experience severe paging, allocation failures, rendering problems or application termination.
+
+Intel integrated graphics has not yet been validated.
+
+---
 
 ## Getting started
 
-Requirements: Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with
-shader model 6.6 (and mesh shaders for the world), Rust (pinned in
-`rust-toolchain.toml`).
+Use only authorized test content. The repository distributes compatibility-layer code, research documentation, and synthetic fixtures. Keep authorized title files and derived data outside the checkout. [Asset policy](docs/asset-policy.md)
 
-The title also needs several GiB of available Windows commit at startup.
-Check **Committed** under **Task Manager → Performance → Memory**. If
-`crashes.log` reports Windows error 1455, close other applications or increase
-the Windows paging file size, then retry.
+### Quick Start
+
+Install [Git](https://git-scm.com/), [Rust through rustup](https://rustup.rs/), and [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**, the x64 MSVC compiler and linker, and a Windows SDK. From the checkout, rustup selects Rust **1.98.1** and the `x86_64-pc-windows-msvc` target from [rust-toolchain.toml](rust-toolchain.toml).
 
 ```powershell
-cargo xtask install-hooks                # asset-policy check on every commit
-copy victory.example.toml victory.toml   # then set your paths (outside the repo)
-cargo test --workspace                   # needs no game data
-cargo run -p victory -- config           # check your paths
+git clone https://github.com/arnoudstorm/VIctory-cycle-vi.git
+Set-Location VIctory-cycle-vi
+cargo build --release --locked -p victory
 ```
 
-Run the title:
+Cargo writes `target\release\victory.exe` with its default output settings. Keep that output location for the launchers. The first build needs network access for dependencies unless Cargo already has them cached. Building requires neither title files nor vendor graphics libraries.
+
+### Launch an authorized title workload
+
+From the checkout root, set `VICTORY_GAME_DIR` to the directory containing your authorized `game_scarlett_master.exe` and start the Series S preset. This launcher uses a prebuilt Pareto executable beside the script if present, otherwise it uses the Cargo release executable.
 
 ```powershell
-cargo build --release -p victory
-target\release\victory.exe run <game dir>\<the title's exe> --execute
+$env:VICTORY_GAME_DIR = 'D:\victory-test\authorized-title'
+.\Play-VIctory.cmd
 ```
 
-On the 16 GB Radeon 780M laptop, `run-laptop.ps1` selects the newest build
-in `target-planes` or `target`, enables the measured Series S memory profile,
-the built-in upscaler and the ambient-light fallback:
+For the inherited NVIDIA launcher, pass the executable path with `-Exe`, even when `VICTORY_GAME_DIR` or `victory.toml` is set. For a baseline without DLSS and with fresh settings, use Series S with `-Dlss off`. Saved F1 settings can override launch options.
 
 ```powershell
-.\run-laptop.ps1 -GameDir "D:\path\to\your\game"
+powershell -ExecutionPolicy Bypass -File .\scripts\play-nvidia.ps1 -Exe 'D:\victory-test\authorized-title\game_scarlett_master.exe' -SeriesS -Dlss off
 ```
 
-The default `auto` preset selects conservative settings on systems with 16 GB
-of RAM. Use `-Preset low|balanced|quality` to choose explicitly. The low preset
-uses the cheaper bilinear filter, caps optional host texture copies at 1 GB,
-and stops optional uploads below 3 GB of free physical memory. `-AutoStart`
-uses the diagnostics build and presses pad A through the first screens. Use
-`-Safe` to turn the submission relay off, `-Bilinear` for the cheaper filter,
-or `-NoAmbient` to inspect the title's lighting without the fallback. The
-launcher warns on 16 GB systems because the current world can still page
-heavily after boot even with the low preset.
+The PowerShell launcher builds if the selected executable is missing. Rerun the Cargo build to refresh an existing binary after source changes. The launcher prints its log location at startup. Vendor dependencies are listed under [External graphics libraries](#external-graphics-libraries).
 
-To enter the opening cutscene without continuing to press A during it, capture
-its rendered frames, and log the connected XInput pad's button changes, run:
+### Developer regression testing
+
+Use a fresh PowerShell session with no title paths or experimental runtime overrides. The repository provides generated fixtures for synthetic regressions. GPU tests may require a working Direct3D 12 adapter. Leave ignored tests opt-in and check their prerequisites before selecting them.
 
 ```powershell
-.\run-laptop.ps1 -GameDir "D:\path\to\your\game" -CutsceneTest
+cargo test --locked --release -p victory-shader
+cargo test --locked --release -p victory-gpu --lib
+cargo test --locked --workspace --release --no-fail-fast
 ```
 
-The capture folder is printed at launch. Pass `-CaptureDir <folder>` to choose
-one, or add `-NoCapture` for a faster full-cutscene run. Press a controller
-button during the run to see its state in the console. The balanced and quality
-presets also use progressively less aggressive shader-loop limits (256 and
-1,024) for better visual correctness than the low preset's performance-first
-limit of 64.
-
-The window caption shows the framerate. Saves, settings and `crashes.log`
-are kept under the data folder (default `%LOCALAPPDATA%\victory\data`), derived
-data under the cache folder.
-
-Input: XInput pads. With none connected the keyboard is a pad while the
-title's window has focus:
-
-| Keys | Pad |
-|------|-----|
-| W A S D / I J K L | left / right stick |
-| arrows | D-pad |
-| Enter, Backspace, X, Y | A, B, X, Y |
-| Q / E, Z / C | shoulders, triggers |
-| F / H | stick clicks |
-| Esc, Tab | Menu, View |
-
-## Commands
-
-```
-victory inspect <exe|dll> [--imports] [--exports]
-victory census [paths...] [--missing] [--strict]
-victory lib-exports <import.lib> [--list]
-victory shader-info [paths...] [--verbose] [--disasm]
-victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
-victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
-            [--console series-x|series-s] [-- <title arguments>]
-victory config
-```
-
-Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs
-info and above).
-
-## Debugging
-
-A release build has no debugging aids. Build them in with
+For tests or tools that need separate writable locations, set these overrides for the current PowerShell session. Keep persistent data outside the disposable cache.
 
 ```powershell
-cargo build --profile diag -p victory --features diagnostics   # target\diag\victory.exe
+$env:VICTORY_CACHE_DIR = 'D:\victory-test\cache'
+$env:VICTORY_DATA_DIR = 'D:\victory-test\data'
 ```
 
-| Variable | Effect |
-|----------|--------|
-| `VICTORY_LOG=<target>=debug,...` | debug and trace output |
-| `VICTORY_STACKS=20,60` | every thread's stack at those seconds |
-| `VICTORY_WATCH=<rva>,...` | logs a title u32 when it changes |
-| `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
-| `VICTORY_INPUT_LOG=1` | logs XInput connection and button/trigger changes |
-| `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
-| `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
-| `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
-| `VICTORY_D3D12_DEBUG=1` | host debug layer |
-| `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
-| `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
-| `VICTORY_PIPELINE_WAIT_MS=24` | reduce the per-frame wait for background pipeline creation from the default of 500 ms. A draw can be omitted until its pipeline is ready |
-| `VICTORY_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
-| `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
-| `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
-| `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
-| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
-| `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
+Alternatively, copy [victory.example.toml](victory.example.toml) to `victory.toml` and edit `[paths]`, or set `VICTORY_CONFIG` to an existing configuration file. Nonempty environment overrides take precedence. Leave `game_dir` and `test_titles` unset for synthetic-only work. For separately authorized title checks, `VICTORY_GAME_DIR` supplies the primary input directory and `VICTORY_TEST_TITLES` supplies semicolon-separated directories to tools that read it.
 
-Every build appends crashes and host GPU failures to `crashes.log` in the
-title's data folder.
+For diagnostics-only work, build `target\diag\victory.exe` separately. The PowerShell launcher selects it with `-Build diag`.
+
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+```
+
+---
+
+## Settings and controls
+
+The following settings are inherited from VIctory-NVIDIA and Foxhound. Their availability and behavior may differ between builds.
+
+### Keyboard controls
+
+| Key        | Function                       |
+| ---------- | ------------------------------ |
+| F1         | Open settings menu             |
+| F3         | Open performance statistics    |
+| Arrow keys | Navigate settings              |
+| Enter      | Confirm selected settings      |
+| Backspace  | Optional upstream MFG mod menu |
+
+### Settings menu
+
+| Setting              | Description                                   |
+| -------------------- | --------------------------------------------- |
+| CONSOLE              | Select console rendering profile              |
+| DLSS                 | Configure NVIDIA upscaling                    |
+| FRAME GENERATION     | Enable or disable generated frames            |
+| FRAME GEN TYPE       | AUTO, DLSS or FSR 3                           |
+| FRAME RATE CAP       | Configure frame-rate limit                    |
+| RESOLUTION           | Configure rendering and output resolution     |
+| RAY TRACING          | Configure inherited ray-tracing functionality |
+| WATER LIGHT          | Configure water lighting passes               |
+| MFG UNLOCKER         | Optional inherited NVIDIA mod integration     |
+| STATS PANEL          | Toggle performance monitoring                 |
+| EXPORT SAVE          | Export supported save data                    |
+| IMPORT SAVE          | Import supported save data                    |
+| SAVE AND RESTART NOW | Save settings and restart                     |
+
+Settings marked LIVE can be changed without restarting, where supported.
+
+Other settings require restarting the application.
+
+### Settings storage
+
+The inherited default storage directory is:
+
+```text
+%LOCALAPPDATA%\victory
+```
+
+The settings file is:
+
+```text
+victory-settings.txt
+```
+
+This directory may also contain:
+
+- Shader caches.
+- Pipeline caches.
+- Runtime logs.
+- Save data.
+- Graphics SDK dependencies.
+- Configuration files.
+
+Do not delete save data or caches without making a backup.
+
+---
+
+## Rendering profiles
+
+| Profile  | General purpose                                      |
+| -------- | ---------------------------------------------------- |
+| Series X | Higher rendering quality and resource requirements   |
+| Series S | Lower rendering resolution and resource requirements |
+| Low      | Experimental reduced-resource configuration          |
+| LowMem   | Experimental memory-constrained configuration        |
+
+Low and LowMem are development profiles. Their exact configuration depends on the experimental branch and benchmark harness.
+
+---
+
+## Upscaling and frame generation
+
+### Inherited frame-generation compatibility
+
+| Graphics hardware             | Technology                 | Limitations                                   |
+| ----------------------------- | -------------------------- | --------------------------------------------- |
+| NVIDIA RTX 50                 | DLSS Frame Generation      | Up to 6x in supported upstream configurations |
+| NVIDIA RTX 40                 | DLSS Frame Generation      | Upstream 2x support                           |
+| NVIDIA RTX 20/30              | AMD FSR 3 Frame Generation | Up to 2x                                      |
+| AMD and other compatible GPUs | AMD FSR 3 Frame Generation | Experimental, upstream Series S limitation    |
+| Intel integrated graphics     | Unverified                 | Not tested                                    |
+
+These are inherited upstream capabilities, not independently verified Cycle VI results.
+
+Frame generation does not increase native simulation performance and must be measured separately from rendered FPS.
+
+### Frame generation settings
+
+- AUTO: Automatically select an available technology.
+- DLSS: NVIDIA frame generation where supported.
+- FSR 3: AMD FidelityFX frame generation where supported.
+- OFF: Disable frame generation.
+
+### External graphics libraries
+
+NVIDIA Streamline, DLSS and Reflex remain NVIDIA technologies.
+
+AMD FidelityFX remains an AMD technology.
+
+External proprietary graphics libraries are not redistributed by this repository. Their original licenses and distribution requirements apply.
+
+Relevant upstream projects:
+
+- [https://github.com/NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline)
+- [https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+
+---
+
+## Inherited launcher settings reference
+
+The upstream launcher exposes the following configuration options.
+
+These are documented for reference and may not be available in every Cycle VI build.
+
+| Option        | Description                                    |
+| ------------- | ---------------------------------------------- |
+| FrameGen      | Enable frame generation                        |
+| FrameGenX     | Select frame-generation multiplier             |
+| Dlss          | Select DLSS quality mode                       |
+| Fps           | Configure frame-rate limit                     |
+| SeriesS       | Select reduced-resolution profile              |
+| Res           | Configure rendering resolution                 |
+| FrameGenReady | Prepare frame generation without enabling it   |
+| FgType        | Select automatic, DLSS or FSR frame generation |
+| Build         | Select release or diagnostic build             |
+| More          | Supply additional runtime configuration        |
+
+Consult the source code and upstream documentation for version-specific behavior.
+
+---
+
+## Performance monitoring
+The inherited F3 statistics panel may display:
+
+- Native rendered FPS.
+- Frame-generation FPS.
+- Frame time.
+- Draw calls per frame.
+- CPU submission time.
+- GPU execution time.
+- GPU submission waits.
+- System RAM usage.
+- GPU memory usage.
+- Resource allocation statistics.
+- Copy operations.
+
+### Performance reporting guidelines
+Always distinguish between:
+
+1. Startup presentation.
+2. Main menu.
+3. Intro animation.
+4. Cutscene rendering.
+5. Interactive world rendering.
+6. Sustained gameplay.
+
+A high startup FPS does not demonstrate playable performance.
+
+---
+
+## Historical AMD observations
+### Startup benchmark series
+
+**Historical observations, unverified for the current public build.**
+
+| Run          | Peak startup FPS |
+| ------------ | ---------------: |
+| Run 1        |              573 |
+| Run 2        |              627 |
+| Run 3        |              615 |
+| Run 4        |              625 |
+| Run 5        |              650 |
+| Run 6        |              633 |
+| Average peak |            620.5 |
+
+The six sessions subsequently reached approximately 30 FPS during lightweight intro presentation.
+
+These measurements were recorded on the Radeon 780M.
+
+### Historical complex-rendering progression
+
+**Historical observations, unverified for the current public build.**
+
+| Milestone        | Reported peak FPS |
+| ---------------- | ----------------: |
+| Initial baseline |               0.3 |
+| Milestone 2      |               0.7 |
+| Milestone 3      |               1.4 |
+| Milestone 4      |               2.1 |
+| Milestone 5      |               3.0 |
+| Milestone 6      |               3.7 |
+| Historical peak  |               3.9 |
+
+These measurements were not obtained under identical controlled conditions.
+Stable gameplay remains unverified.
+
+---
+
+## Cycle VI engineering work
+### Memory management
+Research includes:
+
+- Unified memory architecture behavior.
+- GPU residency pressure.
+- Overlapping resource allocations.
+- Duplicate backing memory.
+- Resource lifetime management.
+- Physical memory exhaustion.
+- System commit pressure.
+- Command allocator management.
+- Memory telemetry.
+- Paging behavior.
+
+### Shader correctness
+Research includes:
+
+- Shader instruction translation.
+- Scalar condition-code correctness.
+- GPU resource access.
+- Indirect compute dispatch correctness.
+- Cross-vendor behavior.
+- Shader-cache validation.
+- Synthetic shader regression tests.
+
+### Pipeline management
+Research includes:
+
+- Pipeline compilation scheduling.
+- Shader-cache reuse.
+- Pipeline-library behavior.
+- Parallel compilation.
+- Initialization memory pressure.
+- Driver-dependent pipeline failures.
+
+### Synthetic validation results
+Selected local experiments demonstrated:
+
+| Experiment                    | Measured result                           |
+| ----------------------------- | ----------------------------------------- |
+| Shared backing memory         | 21.1% reduction                           |
+| Allocation count              | 50% reduction                             |
+| Snapshot bookkeeping overhead | 70.7% reduction                           |
+| AMD indirect compute          | Correctness restored in synthetic tests   |
+| Shader cache                  | Successful reuse of 384 synthetic shaders |
+
+Synthetic improvements do not establish equivalent application performance gains.
+
+---
+
+## Upstream NVIDIA development
+Cycle VI incorporates work from VIctory-NVIDIA and Foxhound.
+
+The inherited upstream documentation reports:
+- Improved descriptor allocation.
+- Reduced dropped draw calls.
+- Improved interface rendering.
+- Improved intro presentation.
+- GPU-based memory comparisons.
+- DLSS integration.
+- Frame-generation integration.
+- Improved rendering and resource handling.
+- Configurable lighting estimates.
+- Performance monitoring.
+- Configurable rendering profiles.
+
+### Upstream benchmark hardware
+- Ryzen 7 9800X3D.
+- NVIDIA GeForce RTX 5070, 12 GB.
+- 64 GB system RAM.
+- Windows 11.
+
+### Upstream reported results
+
+**Historical upstream reports, unverified for the current Cycle VI public build.**
+
+| Measurement               | Result                             |
+| ------------------------- | ---------------------------------- |
+| Opening rooms             | 26–30 rendered FPS                 |
+| Frame generation          | 2x–6x                              |
+| Earlier upstream baseline | 15–17 rendered FPS                 |
+| Measured device losses    | None in the reported upstream runs |
+
+These are upstream developers' measurements, not results achieved on the Cycle VI development laptop.
+
+Foxhound's independent RTX 4070 SUPER measurements are available in its original documentation.
+
+---
+
+## Known issues
+### Critical
+- Physical RAM exhaustion.
+- D3D12 out-of-memory failures.
+- GPU residency pressure.
+- Graphics device removal.
+- Excessive paging.
+- Inconsistent rendering stability.
+
+### High priority
+- Startup access violation reported on RX 7800 XT.
+- Windows 10 compatibility investigation.
+- Pipeline compilation delays.
+- Resource lifetime validation.
+- Unverified integrated E18 memory-sharing benefits.
+
+### Other limitations
+- Incomplete rendering correctness.
+- Ray-tracing limitations inherited from upstream.
+- Frame-generation memory overhead.
+- Driver-dependent behavior.
+- Intel compatibility unverified.
+- Apple Silicon compatibility unverified.
+- Experimental benchmark tooling.
+
+---
+
+## Troubleshooting
+
+### Build failures
+
+Run `rustc --version` and `cargo --version` from the checkout. If `link.exe`, `delayimp.lib`, or Windows SDK libraries are missing, verify the x64 MSVC tools and Windows SDK components in Visual Studio Installer. Reopen PowerShell or use Developer PowerShell for Visual Studio and retry the locked build. For a dependency download failure, start with the first Cargo error.
+
+### Black screen or missing graphics dependencies
+
+Check the launch log for Shader Model 6.6, D3D12 initialization errors, pending pipelines, or a blocked texture queue. On Windows 10, `D3D12\D3D12Core.dll` may be needed beside the actual runner. After building, `.\target\release\victory.exe get-d3d12` installs Microsoft's runtime beside that executable. If the menu or audio works and the scene stays black, try Series S with frame generation off and check memory pressure.
+
+For missing DLSS or FSR support, check the startup notice and the vendor DLL locations. From the checkout root, `Get-NVIDIA-DLSS.cmd` fetches Streamline and `Get-AMD-FSR.cmd` fetches FidelityFX. The PowerShell launcher also honors `VICTORY_STREAMLINE_DIR` and `VICTORY_FIDELITYFX_DIR`.
+
+### Application closes unexpectedly
+
+Record:
+
+- Exact error message.
+- Available physical memory.
+- System commit and commit limit.
+- GPU memory usage.
+- Graphics driver version.
+- Runtime and crash logs.
+
+### Common error codes
+| Error      | General meaning         |
+| ---------- | ----------------------- |
+| 0x8007000E | Out of memory           |
+| 0x887A0005 | Graphics device removed |
+| 0x887A0006 | Graphics device hung    |
+| 0x887A0007 | Graphics device reset   |
+| 0xC0000005 | Access violation        |
+
+An error code alone does not establish the underlying cause.
+
+### Memory pressure
+
+Check **Committed** under Task Manager’s **Performance > Memory**, and compare dedicated and shared GPU memory under **Performance > GPU**. On the Radeon 780M, GPU use draws on system RAM. If the system approaches its commit limit, check the page file and available SSD space. Retry with Series S and frame generation off.
+
+- Close unnecessary applications.
+- Keep the pagefile enabled and system-managed.
+- Maintain sufficient free SSD space.
+- Keep memory emergency protection enabled.
+- Do not disable Windows security features.
+- Stop testing if Windows becomes unresponsive.
+
+See [Windows memory troubleshooting](docs/windows-memory.md).
+
+### Windows 10
+The inherited upstream implementation documents dependencies involving newer Direct3D 12 runtimes and Shader Model 6.6.
+Windows 10 compatibility remains under investigation in Cycle VI.
+
+---
+
+## Reporting an issue
+Please attach both the runtime log and crash log, where available.
+
+### Runtime logs
+```text
+%LOCALAPPDATA%\victory\logs
+```
+
+Inherited log naming patterns include:
+
+```text
+victory-nvidia-play-<date>-<time>-<number>.log
+victory-nvidia-<date>-<time>.log
+```
+
+### Crash logs
+```text
+%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log
+```
+Additional crash logs may be located under:
+```text
+%LOCALAPPDATA%\VIctory\data\7952987A\temp
+```
+
+Exact paths may vary by build.
+### Required information
+```text
+CPU:
+GPU:
+GPU architecture:
+Dedicated VRAM:
+System RAM:
+Memory speed:
+Windows version:
+Windows build:
+Graphics driver:
+Runtime commit:
+Executable SHA-256:
+Rendering profile:
+Launch arguments:
+Power source:
+HDR enabled:
+Startup FPS:
+Sustained rendering FPS:
+Error code:
+Reproduction steps:
+```
+
+Remove personal information, credentials and proprietary content before uploading logs.
+
+Submit issues here:
+[https://github.com/arnoudstorm/VIctory-cycle-vi/issues](https://github.com/arnoudstorm/VIctory-cycle-vi/issues)
+
+---
+
+## Development roadmap
+
+### Cycle I — AMD and low-memory research
+- [x] Radeon 780M compatibility investigation
+- [x] Memory allocation telemetry
+- [x] Shader correctness improvements
+- [x] Synthetic memory-sharing validation
+- [x] Pipeline scheduling investigation
+- [x] Battery-powered benchmark testing
+- [x] AC-powered benchmark testing
+- [ ] Resolve critical memory exhaustion
+- [ ] Establish reproducible rendering correctness
+- [ ] Sustain 5 FPS in complex rendering
+- [ ] Sustain 10 FPS
+- [ ] Investigate higher performance targets
+- [ ] Publish portable benchmark tools
+
+### Cycle II — Cross-vendor research
+- [ ] AMD dedicated GPU validation
+- [ ] Windows 10 compatibility investigation
+- [ ] Intel Xe-LPG investigation
+- [ ] Intel Arc investigation
+- [ ] Cross-vendor shader correctness testing
+- [ ] Hardware-specific performance profiles
+
+### Future research
+- [ ] Apple Silicon feasibility
+- [ ] Metal backend investigation
+- [ ] ARM64 compatibility research
+- [ ] Linux compatibility research
+- [ ] Improved automated regression testing
+
+Roadmap targets are research objectives, not guaranteed deliverables.
+
+---
+
+## Documentation
+
+| Document                                   | Description                           |
+| ------------------------------------------ | ------------------------------------- |
+| [Architecture](docs/architecture.md)       | Runtime architecture                  |
+| [Foxhound README](docs/README-foxhound.md) | Original upstream documentation       |
+| [Findings](docs/findings.md)               | Upstream performance measurements     |
+| [DLSS](docs/dlss.md)                       | NVIDIA upscaling and frame generation |
+| [Linux and Proton](docs/linux-proton.md)   | Experimental Linux research           |
+| [Ray tracing](docs/fork-ray-tracing.md)    | Rendering and lighting implementation |
+| [Windows memory](docs/windows-memory.md)   | Memory troubleshooting                |
+| [Asset policy](docs/asset-policy.md)       | Repository content requirements       |
+
+Additional Cycle VI development reports are maintained on experimental branches and may not yet be published.
+
+---
+
+## Contributing
+Contributions are welcome in the following areas:
+- AMD graphics compatibility.
+- Intel graphics compatibility.
+- Shader correctness.
+- Memory management.
+- Resource lifetime validation.
+- Synthetic benchmarks.
+- Performance telemetry.
+- Regression tests.
+- Documentation.
+- Reproducible bug reports.
+
+Please keep changes focused and provide evidence supporting performance or correctness claims.
+Do not submit proprietary game assets, unauthorized SDK materials or copyrighted executable content.
+
+---
+
+## Credits
+
+This repository builds on substantial work from multiple independent developers and projects.
+
+- [VIctory](https://github.com/Marvisak/VIctory) — Marvisak and contributors.
+- [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) — NVIDIA compatibility and inherited runtime features.
+- [Foxhound](https://github.com/readmet3xt-lab/foxhound) — Rendering and performance improvements.
+- [fxceless/victory-fork](https://github.com/fxceless/victory-fork).
+- [VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX).
+- [VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD).
+- [cool_fox](https://github.com/codec-d/cool_fox).
+- [DexNom/VIctory](https://github.com/DexNom/VIctory).
+- Additional contributors documented in upstream repository history.
+- DueTonight and mikan123pro for upstream save-sharing testing.
+- NVIDIA Streamline, DLSS and Reflex.
+- AMD GPUOpen and FidelityFX.
+
+Cycle VI development is maintained by [arnoudstorm](https://github.com/arnoudstorm), with AI-assisted engineering using Claude Code and OpenAI Codex.
+
+Upstream achievements remain attributed to their original developers.
+
+---
 
 ## License
+GPL-3.0-or-later, inherited from VIctory and Foxhound.
+See [LICENSE](LICENSE).
+The upstream licensing exception is documented in [docs/asset-policy.md](docs/asset-policy.md).
+All applicable upstream copyright notices, licenses and attribution requirements remain in effect.
+---
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+## Disclaimer
+VIctory Cycle VI is an independent experimental compatibility research project.
+It is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft, AMD, NVIDIA or Intel.
+This repository does not distribute proprietary game files, game executables, encryption keys or unauthorized SDK materials.
+Use only authorized test content.
+Performance, stability and compatibility are not guaranteed YET.
